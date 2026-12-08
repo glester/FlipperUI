@@ -1,0 +1,100 @@
+name: Build Windows x64
+
+# Fork-only workflow: builds FlipperUI for Windows x64 only (NSIS, MSI and a
+# portable exe) and publishes them as workflow artifacts. It never creates a
+# tag, draft or GitHub Release. Based on upstream's release.yml (Windows leg).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: Windows-x64
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build NSIS and MSI bundles
+        uses: tauri-apps/tauri-action@v1
+        with:
+          args: "--target x86_64-pc-windows-msvc --bundles nsis,msi"
+          # No tagName/releaseName/releaseId: tauri-action cannot create a Release.
+          uploadWorkflowArtifacts: false
+
+      - name: Collect binaries and checksums
+        id: collect
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $rel = "src-tauri/target/x86_64-pc-windows-msvc/release"
+          $out = "dist-windows"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item "$rel/bundle/nsis/*.exe" $out
+          Copy-Item "$rel/bundle/msi/*.msi" $out
+          # Portable: the raw Tauri binary (frontend embedded). Needs the
+          # WebView2 runtime, which ships with Windows 11.
+          Copy-Item "$rel/flipperui.exe" "$out/FlipperUI_${version}_x64_portable.exe"
+          Push-Location $out
+          Get-ChildItem -File | ForEach-Object {
+            $h = (Get-FileHash $_.Name -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          } | Set-Content -Encoding ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+          Get-ChildItem -File | Format-Table Name, Length
+          Pop-Location
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Upload NSIS installer
+        uses: actions/upload-artifact@v6
+        with:
+          name: FlipperUI-${{ steps.collect.outputs.version }}-windows-x64-nsis
+          if-no-files-found: error
+          path: dist-windows/*-setup.exe
+
+      - name: Upload MSI installer
+        uses: actions/upload-artifact@v6
+        with:
+          name: FlipperUI-${{ steps.collect.outputs.version }}-windows-x64-msi
+          if-no-files-found: error
+          path: dist-windows/*.msi
+
+      - name: Upload portable exe
+        uses: actions/upload-artifact@v6
+        with:
+          name: FlipperUI-${{ steps.collect.outputs.version }}-windows-x64-portable
+          if-no-files-found: error
+          path: dist-windows/*_portable.exe
+
+      - name: Upload checksums
+        uses: actions/upload-artifact@v6
+        with:
+          name: FlipperUI-${{ steps.collect.outputs.version }}-windows-x64-SHA256SUMS
+          if-no-files-found: error
+          path: dist-windows/SHA256SUMS.txt
